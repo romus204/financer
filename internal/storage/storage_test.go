@@ -786,3 +786,31 @@ func TestRemoveSalaryAccountClearsSalary(t *testing.T) {
 		t.Errorf("salary = %+v, want nil", u.Salary)
 	}
 }
+
+func TestPlannedExpensesPersist(t *testing.T) {
+	s, p := openTemp(t)
+	date := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	_ = s.Update(1, func(u *User) error {
+		u.AddPlannedExpense(PlannedExpense{Name: "Аренда", Amount: 4000000, Currency: "RUB", Day: 10})
+		u.AddPlannedExpense(PlannedExpense{Name: "Билеты", Amount: 50000, Currency: "USD", Date: date})
+		return nil
+	})
+	s2 := reopen(t, s, p)
+	s2.View(1, func(u *User) {
+		e := u.PlannedExpenses
+		if len(e) != 2 || e[0].Name != "Аренда" || e[0].Day != 10 || !e[0].Date.IsZero() ||
+			e[1].Currency != "USD" || !e[1].Date.Equal(date) || e[1].Day != 0 {
+			t.Errorf("expenses = %+v", e)
+		}
+	})
+	_ = s2.Update(1, func(u *User) error {
+		u.DeletePlannedExpense(u.PlannedExpenses[0].ID)
+		return nil
+	})
+	s3 := reopen(t, s2, p)
+	s3.View(1, func(u *User) {
+		if len(u.PlannedExpenses) != 1 || u.PlannedExpenses[0].Name != "Билеты" {
+			t.Errorf("after delete: %+v", u.PlannedExpenses)
+		}
+	})
+}

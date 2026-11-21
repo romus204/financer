@@ -2,9 +2,9 @@
 //
 // All users are loaded into memory on open (the bot is personal and the data is small),
 // so reads never hit the database. Every change is written in a single SQL
-// transaction: settings, categories, accounts, salary and vacations are rewritten in
-// full (there are only a few of them), while transactions are written as additions and
-// deletions only.
+// transaction: settings, categories, accounts, salary, vacations and planned expenses
+// are rewritten in full (there are only a few of them), while transactions are written
+// as additions and deletions only.
 package storage
 
 import (
@@ -99,6 +99,18 @@ CREATE TABLE vacations (
 	id         INTEGER NOT NULL,
 	start_date TEXT    NOT NULL,
 	end_date   TEXT    NOT NULL,
+	PRIMARY KEY (user_id, id)
+);
+`,
+	`
+CREATE TABLE planned_expenses (
+	user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	id       INTEGER NOT NULL,
+	name     TEXT    NOT NULL,
+	amount   INTEGER NOT NULL,
+	currency TEXT    NOT NULL,
+	day      INTEGER NOT NULL DEFAULT 0,
+	date     TEXT    NOT NULL DEFAULT '',
 	PRIMARY KEY (user_id, id)
 );
 `,
@@ -319,6 +331,16 @@ func persist(ctx context.Context, tx *sql.Tx, u *User, before map[int64]bool) er
 		}
 	}
 
+	if _, err := tx.ExecContext(ctx, `DELETE FROM planned_expenses WHERE user_id = ?`, u.ID); err != nil {
+		return err
+	}
+	for _, e := range u.PlannedExpenses {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO planned_expenses (user_id, id, name, amount, currency, day, date) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			u.ID, e.ID, e.Name, e.Amount, e.Currency, e.Day, formatOpt(e.Date, dateLayout)); err != nil {
+			return err
+		}
+	}
+
 	// Transactions are never edited, so inserting new ones and deleting removed ones is enough.
 	insert, err := tx.PrepareContext(ctx, `
 		INSERT INTO transactions (user_id, id, type, account_id, amount, to_account_id, to_amount, market_to_amount, category, note, created_at)
@@ -458,6 +480,29 @@ func loadUsers(ctx context.Context, db *sql.DB, onlyID int64) (map[int64]*User, 
 		})
 	if err != nil {
 		return nil, fmt.Errorf("чтение отпусков: %w", err)
+	}
+
+	err = query(ctx, db, `
+		SELECT user_id, id, name, amount, currency, day, date
+		FROM planned_expenses WHERE (? = 0 OR user_id = ?) ORDER BY user_id, id`,
+		onlyID, func(rows *sql.Rows) error {
+			var uid int64
+			var date string
+			e := PlannedExpense{}
+			if err := rows.Scan(&uid, &e.ID, &e.Name, &e.Amount, &e.Currency, &e.Day, &date); err != nil {
+				return err
+			}
+			var err error
+			if e.Date, err = parseOpt(date, dateLayout); err != nil {
+				return err
+			}
+			if u := users[uid]; u != nil {
+				u.PlannedExpenses = append(u.PlannedExpenses, e)
+			}
+			return nil
+		})
+	if err != nil {
+		return nil, fmt.Errorf("чтение плановых расходов: %w", err)
 	}
 
 	err = query(ctx, db, `

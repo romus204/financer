@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1784,7 +1785,7 @@ func TestPlanWithoutSalaryOffersSetup(t *testing.T) {
 	h := newHarness(t, "")
 	h.type_(btnPlan)
 	last := h.tg.last(t)
-	contains(t, last.text(), "Плановые доходы")
+	contains(t, last.text(), "Прогноз")
 	if !last.hasButton("p:s") {
 		t.Errorf("no salary setup button: %v", last.buttons())
 	}
@@ -1954,5 +1955,171 @@ func TestTodaysPaymentHiddenOnlyByMatchingIncome(t *testing.T) {
 	d.todayIn = []int64{150000, amount * 9 / 10}
 	if ps, received := d.upcoming(today, today); len(ps) != 0 || !received {
 		t.Errorf("the recorded salary was not matched: %+v, %v", ps, received)
+	}
+}
+
+func TestPlannedExpensesInForecast(t *testing.T) {
+	today := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	loan := storage.Account{ID: 5, Name: "Ипотека", Kind: storage.KindLoan, Currency: "RUB", PaymentAmount: 3000000, PaymentDay: 15}
+	card := storage.Account{ID: 6, Name: "Кредитка", Kind: storage.KindCredit, Currency: "RUB",
+		MinPayment: 300000, MinPaymentDue: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)}
+	d := planData{
+		base: "RUB",
+		expenses: []storage.PlannedExpense{
+			{ID: 1, Name: "Аренда", Amount: 4000000, Currency: "RUB", Day: 31}, // the last day in November
+			{ID: 2, Name: "Билеты", Amount: 6000000, Currency: "RUB", Date: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)},
+			{ID: 3, Name: "Старое", Amount: 100, Currency: "RUB", Date: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)},
+		},
+		debts: []debtPlan{
+			{acc: loan, balance: -4000000}, // only 40 000 ₽ left: the second payment is 10 000 ₽
+			{acc: card, balance: -1000000, paid: 100000},
+		},
+	}
+	evs, paid := d.plannedExpenses(today, until)
+	if paid {
+		t.Error("nothing was recorded today")
+	}
+	type want struct {
+		date   string
+		amount int64
+	}
+	got := map[want]bool{}
+	for _, e := range evs {
+		got[want{e.date.Format("2006-01-02"), e.amount}] = true
+	}
+	for _, w := range []want{
+		{"2026-11-30", -4000000},
+		{"2026-12-31", -4000000},
+		{"2026-12-25", -6000000},
+		{"2026-12-15", -3000000},
+		{"2027-01-15", 0}, // out of range, must not appear
+	} {
+		if w.amount != 0 && !got[w] {
+			t.Errorf("missing %+v in %+v", w, evs)
+		}
+	}
+	if !got[want{"2026-11-21", -200000}] {
+		t.Errorf("overdue minimum payment (3 000 − 1 000 paid) not moved to today: %+v", evs)
+	}
+	if len(evs) != 5 {
+		t.Errorf("got %d expenses, want 5 (loan payment for 15 November is past): %+v", len(evs), evs)
+	}
+
+	// The loan stops once repaid.
+	d.debts[0].balance = -1000000
+	d.expenses, d.debts = nil, d.debts[:1]
+	today = time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	evs, _ = d.plannedExpenses(today, until)
+	if len(evs) != 1 || evs[0].amount != -1000000 {
+		t.Errorf("loan payments = %+v, want a single 10 000 ₽", evs)
+	}
+
+	// An expense recorded today hides the planned one.
+	d = planData{expenses: []storage.PlannedExpense{{ID: 1, Name: "Аренда", Amount: 4000000, Currency: "RUB", Day: 10}},
+		todayOut: []amountIn{{4000000, "USD"}, {3900000, "RUB"}}}
+	evs, paid = d.plannedExpenses(today, until)
+	if !paid || len(evs) != 1 || evs[0].date.Day() != 10 || evs[0].date.Month() != time.December {
+		t.Errorf("today's rent not matched: %+v, %v", evs, paid)
+	}
+}
+
+func TestAddPlannedExpenseAndForecast(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 10000000)
+	_ = h.b.store.Update(testUser, func(u *storage.User) error {
+		u.Salary = &storage.Salary{AccountID: acc, Currency: "RUB", Amount: 10000000, AdvanceDay: 20, PayDay: 5}
+		return nil
+	})
+	h.press(1, "p:e")
+	h.pressLast("p:ea")
+	h.type_("Аренда <b>")
+	h.type_("40 000")
+	h.type_("40")
+	contains(t, h.tg.last(t).text(), "от 1 до 31")
+	h.type_("10")
+
+	var exps []storage.PlannedExpense
+	h.user(func(u *storage.User) { exps = slices.Clone(u.PlannedExpenses) })
+	if len(exps) != 1 || exps[0] != (storage.PlannedExpense{ID: exps[0].ID, Name: "Аренда <b>", Amount: 4000000, Currency: "RUB", Day: 10}) {
+		t.Fatalf("expenses = %+v", exps)
+	}
+	text := h.tg.last(t).text()
+	contains(t, text, "✅ Добавлено: Аренда &lt;b&gt;")
+	contains(t, text, "каждый месяц 10-го")
+
+	// A one-off expense in another currency.
+	h.pressLast("p:ea")
+	h.type_("Билеты")
+	h.type_("500$")
+	h.type_(time.Now().UTC().AddDate(0, 0, 10).Format("02.01.2006"))
+	h.user(func(u *storage.User) { exps = slices.Clone(u.PlannedExpenses) })
+	if len(exps) != 2 || exps[1].Currency != "USD" || exps[1].Day != 0 || exps[1].Date.IsZero() {
+		t.Fatalf("expenses = %+v", exps)
+	}
+
+	h.press(1, "p:m")
+	text = h.tg.last(t).text()
+	contains(t, text, "➖")
+	contains(t, text, "Аренда &lt;b&gt;")
+	contains(t, text, "➖ Уйдёт:")
+	contains(t, text, "Билеты")
+	if !h.tg.last(t).hasButton("p:e") {
+		t.Error("no planned expenses button on the forecast")
+	}
+
+	h.press(1, fmt.Sprintf("p:ed:%d", exps[0].ID))
+	h.user(func(u *storage.User) {
+		if len(u.PlannedExpenses) != 1 {
+			t.Errorf("expense not deleted: %+v", u.PlannedExpenses)
+		}
+	})
+}
+
+func TestForecastWithLoanOnly(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Карта", storage.KindBank, "RUB", 5000000)
+	loan := h.addAccount("Ипотека", storage.KindLoan, "RUB", -100000000)
+	_ = h.b.store.Update(testUser, func(u *storage.User) error {
+		a := u.Account(loan)
+		a.PaymentAmount, a.PaymentDay = 3000000, 15
+		return nil
+	})
+	h.type_(btnPlan)
+	text := h.tg.last(t).text()
+	contains(t, text, "Зарплата не указана")
+	contains(t, text, "платёж по кредиту")
+	contains(t, text, "Будет к")
+}
+
+func TestLoanPaidTodayWithPartialRemainder(t *testing.T) {
+	today := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	loan := storage.Account{ID: 5, Name: "Кредит", Kind: storage.KindLoan, Currency: "RUB", PaymentAmount: 3000000, PaymentDay: 15}
+	// 35 000 ₽ were left, 30 000 ₽ paid today: only the last 5 000 ₽ in December remain.
+	d := planData{debts: []debtPlan{{acc: loan, balance: -500000, paidToday: 3000000}}}
+	evs, paid := d.plannedExpenses(today, until)
+	if !paid || len(evs) != 1 || evs[0].amount != -500000 || evs[0].date.Month() != time.December {
+		t.Errorf("got %+v, %v", evs, paid)
+	}
+}
+
+func TestLongForecastFitsTelegramLimit(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 100000)
+	_ = h.b.store.Update(testUser, func(u *storage.User) error {
+		u.Salary = &storage.Salary{AccountID: acc, Currency: "RUB", Amount: 10000000, AdvanceDay: 20, PayDay: 5}
+		for i := range maxPlannedExpenses {
+			u.AddPlannedExpense(storage.PlannedExpense{Name: strings.Repeat("Расход", 5), Amount: int64(100000 + i), Currency: "RUB", Day: i%28 + 1})
+		}
+		return nil
+	})
+	h.press(1, "p:d")
+	h.type_(time.Now().UTC().AddDate(maxPlanYears, 0, -1).Format("02.01.2006"))
+	text := h.tg.last(t).text()
+	contains(t, text, "… и ещё")
+	contains(t, text, "Будет к")
+	if n := len([]rune(text)); n > 4096 {
+		t.Errorf("message is %d characters long", n)
 	}
 }

@@ -63,6 +63,9 @@ const (
 	stepVacStart   // first day of a vacation
 	stepVacEnd     // last day or length of a vacation
 	stepPlanDate   // date to forecast the money for
+	stepExpName    // name of a planned expense
+	stepExpAmount  // amount of a planned expense
+	stepExpWhen    // day of month or date of a planned expense
 )
 
 type session struct {
@@ -250,6 +253,8 @@ func (b *Bot) onMessage(ctx context.Context, m *tg.Message) {
 		b.inputCategory(r, s, text)
 	case stepSalAmount, stepSalAdvance, stepSalPayDay, stepVacStart, stepVacEnd, stepPlanDate:
 		b.inputPlan(r, s, text)
+	case stepExpName, stepExpAmount, stepExpWhen:
+		b.inputPlannedExpense(r, s, text)
 	default:
 		b.quickEntry(r, s, text)
 	}
@@ -355,7 +360,7 @@ func (b *Bot) cmdHelp(r *req) {
 <b>💼 Баланс</b> — остатки по каждому счёту, итоги по валютам и общий итог в основной валюте.
 <b>📜 История</b> — последние операции с итогами за день, любую можно открыть и удалить.
 <b>📊 Отчёт</b> — доходы и расходы по категориям за месяц.
-<b>📈 Прогноз</b> — плановые доходы. Укажи зарплату на руки и дни аванса и зарплаты: бот посчитает выплаты по рабочим дням производственного календаря, учтёт отпуска и отпускные и покажет, сколько денег будет к любой дате.
+<b>📈 Прогноз</b> — плановые доходы. Укажи зарплату на руки и дни аванса и зарплаты: бот посчитает выплаты по рабочим дням производственного календаря, учтёт отпуска и отпускные. Добавь плановые расходы (аренда, подписки, разовые покупки) — вместе с платежами по кредитам и кредиткам они вычитаются из прогноза, и видно, сколько денег будет к любой дате.
 <b>⚙️ Настройки</b> — основная валюта, категории, экспорт в CSV.
 
 После каждой записи есть кнопка <b>↩️ Отменить</b>. /cancel — прервать любое действие.`)

@@ -13,9 +13,10 @@ import (
 	"financer/internal/workcal"
 )
 
-// planDraft is the salary or vacation being entered.
+// planDraft is the salary, vacation or planned expense being entered.
 type planDraft struct {
 	accountID  int64
+	name       string
 	currency   string
 	amount     int64
 	advanceDay int
@@ -23,10 +24,11 @@ type planDraft struct {
 }
 
 const (
-	maxVacations  = 20
-	maxVacDays    = 366
-	maxPlanYears  = 2
-	planHorizonMo = 1 // the forecast screen shows payments until the end of the next month
+	maxForecastLines = 40 // Telegram limits a message to 4096 characters
+	maxVacations     = 20
+	maxVacDays       = 366
+	maxPlanYears     = 2
+	planHorizonMo    = 1 // the forecast screen shows payments until the end of the next month
 )
 
 var weekdayShort = [...]string{"вс", "пн", "вт", "ср", "чт", "пт", "сб"}
@@ -36,21 +38,54 @@ type planData struct {
 	salary    *storage.Salary
 	accLabel  string
 	vacations []storage.Vacation
+	expenses  []storage.PlannedExpense
+	debts     []debtPlan
 	own       map[string]int64 // own money (not debts) per currency
 	todayIn   []int64          // incomes recorded today on the salary account
+	todayOut  []amountIn       // expenses recorded today
 	base      string
+}
+
+type amountIn struct {
+	amount   int64
+	currency string
+}
+
+// debtPlan is a loan or a credit card with its scheduled payments.
+type debtPlan struct {
+	acc       storage.Account
+	balance   int64
+	paid      int64 // credit card: money put on it since the statement
+	paidToday int64 // loan: money put on it today
 }
 
 func (b *Bot) planSnapshot(r *req, today time.Time) planData {
 	var d planData
 	b.store.View(r.uid, func(u *storage.User) {
 		d.base = u.BaseCurrency
-		d.vacations = append([]storage.Vacation(nil), u.Vacations...)
+		d.vacations = slices.Clone(u.Vacations)
+		d.expenses = slices.Clone(u.PlannedExpenses)
 		d.own = map[string]int64{}
+		dayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, b.cfg.Location)
 		bal := u.Balances()
 		for _, a := range u.ActiveAccounts() {
-			if !a.Kind.IsDebt() {
+			switch {
+			case !a.Kind.IsDebt():
 				d.own[a.Currency] += bal[a.ID]
+			case bal[a.ID] < 0:
+				dp := debtPlan{acc: *a, balance: bal[a.ID], paidToday: u.PaidSince(a.ID, dayStart)}
+				if a.MinPayment > 0 {
+					dp.paid = u.PaidSince(a.ID, a.StatementAt)
+				}
+				d.debts = append(d.debts, dp)
+			}
+		}
+		for _, t := range u.Transactions {
+			if t.Type != storage.TxExpense || t.CreatedAt.Before(dayStart) {
+				continue
+			}
+			if a := u.Account(t.AccountID); a != nil {
+				d.todayOut = append(d.todayOut, amountIn{t.Amount, a.Currency})
 			}
 		}
 		if u.Salary == nil {
@@ -60,13 +95,24 @@ func (b *Bot) planSnapshot(r *req, today time.Time) planData {
 		d.salary = &sal
 		d.accLabel, _ = accRef(u, sal.AccountID)
 		for _, t := range u.Transactions {
-			if t.Type == storage.TxIncome && t.AccountID == sal.AccountID && civilDate(t.CreatedAt.In(b.cfg.Location)).Equal(today) {
+			if t.Type == storage.TxIncome && t.AccountID == sal.AccountID && !t.CreatedAt.Before(dayStart) {
 				d.todayIn = append(d.todayIn, t.Amount)
 			}
 		}
 	})
 	return d
 }
+
+// empty reports whether there is nothing to forecast.
+func (d planData) empty() bool {
+	return d.salary == nil && len(d.expenses) == 0 && !slices.ContainsFunc(d.debts, func(dp debtPlan) bool {
+		return (dp.acc.PaymentAmount > 0 && dp.acc.PaymentDay > 0) || dp.acc.MinPayment > 0
+	})
+}
+
+// closeTo reports whether a recorded amount is about the planned one: bonuses,
+// deductions and price changes make them differ, so a quarter either way matches.
+func closeTo(v, planned int64) bool { return v*4 >= planned*3 && v*4 <= planned*5 }
 
 // upcoming returns the payments from today to the given date. A payment due today is
 // left out once an income of about the same amount has been recorded on the salary
@@ -78,8 +124,7 @@ func (d planData) upcoming(today, until time.Time) (ps []income.Payment, receive
 	incomes := slices.Clone(d.todayIn)
 	for _, p := range income.Schedule(*d.salary, d.vacations, today, until) {
 		if p.Date.Equal(today) {
-			// Bonuses and deductions make the real amount differ, so a quarter either way matches.
-			if i := slices.IndexFunc(incomes, func(v int64) bool { return v*4 >= p.Amount*3 && v*4 <= p.Amount*5 }); i >= 0 {
+			if i := slices.IndexFunc(incomes, func(v int64) bool { return closeTo(v, p.Amount) }); i >= 0 {
 				incomes = slices.Delete(incomes, i, i+1)
 				received = true
 				continue
@@ -90,25 +135,129 @@ func (d planData) upcoming(today, until time.Time) (ps []income.Payment, receive
 	return ps, received
 }
 
+// event is a single line of the forecast: an income or an expense.
+type event struct {
+	date     time.Time
+	amount   int64 // negative for expenses
+	currency string
+	what     string
+	note     string
+}
+
+// events merges the planned incomes and expenses from today to until, sorted by date;
+// on the same day incomes go first. done reports that some of today's were already recorded.
+func (d planData) events(today, until, now time.Time) (evs []event, done bool) {
+	ps, received := d.upcoming(today, until)
+	for _, p := range ps {
+		evs = append(evs, event{p.Date, p.Amount, d.salary.Currency, paymentWhat(p, now), paymentNote(p)})
+	}
+	exps, paid := d.plannedExpenses(today, until)
+	evs = append(evs, exps...)
+	slices.SortStableFunc(evs, func(a, b event) int { return a.date.Compare(b.date) })
+	return evs, received || paid
+}
+
+// plannedExpenses returns the user's planned expenses, the loan payments and the credit
+// card minimum payments from today to until. An expense due today is left out once one of
+// about the same amount has been recorded; paid reports whether one was.
+func (d planData) plannedExpenses(today, until time.Time) (evs []event, paid bool) {
+	spent := slices.Clone(d.todayOut)
+	add := func(date time.Time, amount int64, cur, what, note string) {
+		if date.Before(today) || date.After(until) || amount <= 0 {
+			return
+		}
+		evs = append(evs, event{date, -amount, cur, what, note})
+	}
+	for _, e := range d.expenses {
+		if e.Day == 0 {
+			if e.Date.Equal(today) && takeSpent(&spent, e.Amount, e.Currency) {
+				paid = true
+				continue
+			}
+			add(e.Date, e.Amount, e.Currency, esc(e.Name), "")
+			continue
+		}
+		for m := monthOf(today); !m.After(until); m = m.AddDate(0, 1, 0) {
+			date := dayIn(m, e.Day)
+			if date.Equal(today) && takeSpent(&spent, e.Amount, e.Currency) {
+				paid = true
+				continue
+			}
+			add(date, e.Amount, e.Currency, esc(e.Name), "")
+		}
+	}
+	for _, dp := range d.debts {
+		a := dp.acc
+		switch {
+		case a.Kind == storage.KindLoan && a.PaymentAmount > 0 && a.PaymentDay > 0:
+			left := -dp.balance // payments stop once the loan is repaid
+			for m := monthOf(today); !m.After(until) && left > 0; m = m.AddDate(0, 1, 0) {
+				date := dayIn(m, a.PaymentDay)
+				amount := min(a.PaymentAmount, left)
+				// The balance already includes today's payment, so it is compared with the
+				// payment due before it; paying more, e.g. ahead of schedule, counts too.
+				if date.Equal(today) && dp.paidToday*4 >= min(a.PaymentAmount, left+dp.paidToday)*3 {
+					paid = true
+					continue
+				}
+				if !date.Before(today) {
+					left -= amount
+				}
+				add(date, amount, a.Currency, accLabel(&a), "платёж по кредиту")
+			}
+		case a.Kind == storage.KindCredit && a.MinPayment > 0 && !a.MinPaymentDue.IsZero():
+			left := minPaymentLeft(&a, dp.balance, dp.paid)
+			date, note := a.MinPaymentDue, "мин. платёж по кредитке"
+			if date.Before(today) {
+				date, note = today, "⚠️ просроченный мин. платёж"
+			}
+			add(date, left, a.Currency, accLabel(&a), note)
+		}
+	}
+	return evs, paid
+}
+
+// takeSpent finds and removes an expense recorded today of about the given amount.
+func takeSpent(spent *[]amountIn, amount int64, cur string) bool {
+	i := slices.IndexFunc(*spent, func(s amountIn) bool { return s.currency == cur && closeTo(s.amount, amount) })
+	if i < 0 {
+		return false
+	}
+	*spent = slices.Delete(*spent, i, i+1)
+	return true
+}
+
+func monthOf(t time.Time) time.Time { return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC) }
+
+// dayIn is the given day of the month m; a day missing from a short month is its last day.
+func dayIn(m time.Time, day int) time.Time {
+	last := m.AddDate(0, 1, -1).Day()
+	return time.Date(m.Year(), m.Month(), min(day, last), 0, 0, 0, 0, time.UTC)
+}
+
 func (b *Bot) planToday() (now, today time.Time) {
 	now = time.Now().In(b.cfg.Location)
 	return now, civilDate(now)
 }
 
-// showPlan shows the salary settings and the payments until the end of the next month.
+// showPlan shows the salary settings and the forecast until the end of the next month.
 func (b *Bot) showPlan(r *req, prefix string) {
 	now, today := b.planToday()
 	d := b.planSnapshot(r, today)
-	if d.salary == nil {
-		b.show(r, prefix+"📈 <b>Плановые доходы</b>\n\nУкажите зарплату и дни выплат — бот сам посчитает аванс и зарплату по рабочим дням производственного календаря, учтёт отпуска и отпускные и покажет, сколько денег будет к нужной дате.",
-			kb(row(btn("💼 Указать зарплату", "p:s")), row(btn("🏖 Отпуска", "p:v"))))
+	if d.empty() {
+		b.show(r, prefix+"📈 <b>Прогноз</b>\n\nУкажите зарплату и дни выплат — бот сам посчитает аванс и зарплату по рабочим дням производственного календаря, учтёт отпуска и отпускные. Добавьте плановые расходы — аренду, подписки, разовые покупки; платежи по кредитам и кредиткам учитываются сами. Бот покажет, сколько денег будет к нужной дате.",
+			kb(row(btn("💼 Указать зарплату", "p:s")), row(btn("🧾 Плановые расходы", "p:e"), btn("🏖 Отпуска", "p:v"))))
 		return
 	}
 	until := time.Date(today.Year(), today.Month()+planHorizonMo+1, 0, 0, 0, 0, 0, time.UTC)
 
 	var sb strings.Builder
-	sb.WriteString(prefix + "📈 <b>Плановые доходы</b>\n\n")
-	sb.WriteString(salaryLine(d) + "\n")
+	sb.WriteString(prefix + "📈 <b>Прогноз</b>\n\n")
+	if d.salary != nil {
+		sb.WriteString(salaryLine(d) + "\n")
+	} else {
+		sb.WriteString("💼 Зарплата не указана\n")
+	}
 	for _, v := range d.vacations {
 		if !v.End.Before(today) {
 			sb.WriteString("🏖 Отпуск " + vacRange(v, now) + "\n")
@@ -117,7 +266,7 @@ func (b *Bot) showPlan(r *req, prefix string) {
 	sb.WriteString("\n" + b.forecast(r, d, today, until, now))
 	b.show(r, strings.TrimRight(sb.String(), "\n"), kb(
 		row(btn("🔮 Сколько будет к дате", "p:d")),
-		row(btn("💼 Зарплата", "p:s"), btn("🏖 Отпуска", "p:v")),
+		row(btn("💼 Зарплата", "p:s"), btn("🧾 Расходы", "p:e"), btn("🏖 Отпуска", "p:v")),
 		row(btn("🔄 Обновить", "p:m")),
 	))
 }
@@ -126,7 +275,7 @@ func (b *Bot) showPlan(r *req, prefix string) {
 func (b *Bot) showPlanUntil(r *req, until time.Time) {
 	now, today := b.planToday()
 	d := b.planSnapshot(r, today)
-	if d.salary == nil {
+	if d.empty() {
 		b.showPlan(r, "")
 		return
 	}
@@ -134,10 +283,10 @@ func (b *Bot) showPlanUntil(r *req, until time.Time) {
 	b.show(r, strings.TrimRight(text, "\n"), kb(row(btn("🔮 Другая дата", "p:d"), btn("« Назад", "p:m"))))
 }
 
-// forecast lists the payments from today to until with the running total of own money.
+// forecast lists the incomes and expenses from today to until with the running total of
+// own money in the base currency.
 func (b *Bot) forecast(r *req, d planData, today, until, now time.Time) string {
-	ps, received := d.upcoming(today, until)
-	cur := d.salary.Currency
+	evs, done := d.events(today, until, now)
 	var sb strings.Builder
 
 	ownCurs := sortCurrencies(d.own, d.base)
@@ -145,53 +294,123 @@ func (b *Bot) forecast(r *req, d planData, today, until, now time.Time) string {
 	if len(d.own) == 0 {
 		converted = true
 	}
-	// The running total is kept in the base currency; payments in another currency are converted.
-	_, salOK := b.rates.Convert(r.ctx, 0, cur, d.base)
-	running := converted && salOK
-	foreign := cur != d.base || len(ownCurs) > 1 || (len(ownCurs) == 1 && ownCurs[0] != d.base)
+	in, out := map[string]int64{}, map[string]int64{}
+	ownApprox := ""
+	if slices.ContainsFunc(ownCurs, func(c string) bool { return c != d.base }) {
+		ownApprox = "≈ "
+	}
+	foreign := ownApprox != ""
+	running := converted
+	for _, e := range evs {
+		if e.amount > 0 {
+			in[e.currency] += e.amount
+		} else {
+			out[e.currency] -= e.amount
+		}
+		foreign = foreign || e.currency != d.base
+		if _, ok := b.rates.Convert(r.ctx, 0, e.currency, d.base); !ok {
+			running = false
+		}
+	}
 	approx := ""
 	if foreign {
 		approx = "≈ "
 	}
 
-	if len(ps) == 0 {
-		sb.WriteString("До " + dayMonth(until, now) + " выплат не ожидается.\n")
+	// total converts the sums so far per currency at once, so that the last line matches the total below.
+	cum := map[string]int64{}
+	total := func() int64 {
+		sum := ownSum
+		for c, v := range cum {
+			conv, _ := b.rates.Convert(r.ctx, v, c, d.base)
+			sum += conv
+		}
+		return sum
+	}
+	var low int64
+	var lowDate time.Time
+	if len(evs) == 0 {
+		sb.WriteString("До " + dayMonth(until, now) + " поступлений и платежей не ожидается.\n")
 	} else {
-		sb.WriteString("<b>Поступления</b>\n")
-		var paid int64
-		for _, p := range ps {
-			fmt.Fprintf(&sb, "%s — %s · <b>%s</b>", planDate(p.Date, now), paymentWhat(p, now), money.Format(p.Amount, cur))
+		sb.WriteString("<b>Поступления и платежи</b>\n")
+		low = ownSum
+		for i, e := range evs {
+			shown := i < maxForecastLines
+			sign := "➕"
+			if e.amount < 0 {
+				sign = "➖"
+			}
+			if shown {
+				fmt.Fprintf(&sb, "%s %s — %s · <b>%s</b>", sign, planDate(e.date, now), e.what, money.Format(max(e.amount, -e.amount), e.currency))
+			}
 			if running {
-				// The sum so far is converted at once so that the last line matches the total below.
-				paid += p.Amount
-				v, _ := b.rates.Convert(r.ctx, paid, cur, d.base)
-				fmt.Fprintf(&sb, " → %s%s", approx, money.Format(ownSum+v, d.base))
+				cum[e.currency] += e.amount
+				t := total()
+				if t < low {
+					low, lowDate = t, e.date
+				}
+				if shown {
+					warn := ""
+					if t < 0 {
+						warn = "⚠️ "
+					}
+					fmt.Fprintf(&sb, " → %s%s%s", warn, approx, money.Format(t, d.base))
+				}
+			}
+			if !shown {
+				continue
 			}
 			sb.WriteString("\n")
-			if note := paymentNote(p); note != "" {
-				sb.WriteString("<i>" + note + "</i>\n")
+			if e.note != "" {
+				sb.WriteString("<i>" + e.note + "</i>\n")
 			}
 		}
-		fmt.Fprintf(&sb, "\n➕ Придёт до %s: <b>%s</b>\n", dayMonth(until, now), money.Format(income.Sum(ps), cur))
+		if n := len(evs) - maxForecastLines; n > 0 {
+			fmt.Fprintf(&sb, "<i>… и ещё %d — они учтены в итогах ниже.</i>\n", n)
+		}
+		sb.WriteString("\n")
+		if len(in) > 0 {
+			fmt.Fprintf(&sb, "➕ Придёт: <b>%s</b>\n", formatTotals(in, d.base))
+		}
+		if len(out) > 0 {
+			fmt.Fprintf(&sb, "➖ Уйдёт: <b>%s</b>\n", formatTotals(out, d.base))
+		}
 	}
-	if received {
-		sb.WriteString("<i>Сегодняшняя выплата уже записана — она учтена в балансе.</i>\n")
+	if done {
+		sb.WriteString("<i>Сегодняшние поступления и платежи, которые уже записаны, учтены в балансе.</i>\n")
 	}
 
 	if !converted {
 		sb.WriteString("\n<i>Курсы валют сейчас недоступны — итог с учётом остатков не посчитан.</i>\n")
 		return sb.String()
 	}
-	fmt.Fprintf(&sb, "\n💼 Сейчас на счетах: %s<b>%s</b>\n", approx, money.Format(ownSum, d.base))
+	fmt.Fprintf(&sb, "\n💼 Сейчас на счетах: %s<b>%s</b>\n", ownApprox, money.Format(ownSum, d.base))
 	if running {
-		sum, _ := b.rates.Convert(r.ctx, income.Sum(ps), cur, d.base)
-		fmt.Fprintf(&sb, "💰 Будет к %s: %s<b>%s</b>\n", dayMonth(until, now), approx, money.Format(ownSum+sum, d.base))
+		fmt.Fprintf(&sb, "💰 Будет к %s: %s<b>%s</b>\n", dayMonth(until, now), approx, money.Format(total(), d.base))
+		if !lowDate.IsZero() && low < total() {
+			warn := "📉"
+			if low < 0 {
+				warn = "⚠️"
+			}
+			fmt.Fprintf(&sb, "%s Меньше всего — %s: %s<b>%s</b>\n", warn, dayMonth(lowDate, now), approx, money.Format(low, d.base))
+		}
+	} else if len(evs) > 0 {
+		sb.WriteString("<i>Нет курса для части сумм — итог не посчитан.</i>\n")
 	}
 	if len(missing) > 0 {
 		sb.WriteString("<i>без учёта (нет курса): " + strings.Join(missing, ", ") + "</i>\n")
 	}
-	sb.WriteString("<i>Без учёта будущих расходов. Суммы — оценка: премии, больничные и удержания не учитываются.</i>\n")
+	sb.WriteString("<i>Повседневные траты не учитываются — только плановые расходы. Суммы — оценка: премии, больничные и удержания не учитываются.</i>\n")
 	return sb.String()
+}
+
+// formatTotals lists per-currency totals with the base currency first: «10 000 ₽, 50 $».
+func formatTotals(totals map[string]int64, base string) string {
+	var parts []string
+	for _, c := range sortCurrencies(totals, base) {
+		parts = append(parts, money.Format(totals[c], c))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func salaryLine(d planData) string {
@@ -342,6 +561,9 @@ func (b *Bot) cbPlan(r *req, s *session, p []string) {
 		}
 		r.toast = "Отпуск удалён"
 		b.showVacations(r, "")
+
+	case "e", "ea", "ed":
+		b.cbPlannedExpense(r, s, p)
 
 	case "d":
 		s.reset()

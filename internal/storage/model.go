@@ -106,19 +106,31 @@ type Vacation struct {
 	End   time.Time `json:"end"`
 }
 
+// PlannedExpense is an expected expense: monthly on Day, or once on Date when Day is 0.
+// Date is a calendar date at midnight UTC.
+type PlannedExpense struct {
+	ID       int64     `json:"id"`
+	Name     string    `json:"name"`
+	Amount   int64     `json:"amount"`
+	Currency string    `json:"currency"`
+	Day      int       `json:"day,omitempty"`
+	Date     time.Time `json:"date,omitzero"`
+}
+
 // User holds all data of a single user. Balances are not stored but computed from
 // transactions, so deleting any transaction automatically corrects the balances.
 type User struct {
-	ID                int64          `json:"id"`
-	BaseCurrency      string         `json:"base_currency"`
-	DefaultAccountID  int64          `json:"default_account_id,omitempty"`
-	ExpenseCategories []string       `json:"expense_categories"`
-	IncomeCategories  []string       `json:"income_categories"`
-	Accounts          []*Account     `json:"accounts"`
-	Transactions      []*Transaction `json:"transactions"`
-	Salary            *Salary        `json:"salary,omitempty"`
-	Vacations         []Vacation     `json:"vacations,omitempty"`
-	NextID            int64          `json:"next_id"`
+	ID                int64            `json:"id"`
+	BaseCurrency      string           `json:"base_currency"`
+	DefaultAccountID  int64            `json:"default_account_id,omitempty"`
+	ExpenseCategories []string         `json:"expense_categories"`
+	IncomeCategories  []string         `json:"income_categories"`
+	Accounts          []*Account       `json:"accounts"`
+	Transactions      []*Transaction   `json:"transactions"`
+	Salary            *Salary          `json:"salary,omitempty"`
+	Vacations         []Vacation       `json:"vacations,omitempty"`
+	PlannedExpenses   []PlannedExpense `json:"planned_expenses,omitempty"`
+	NextID            int64            `json:"next_id"`
 }
 
 var (
@@ -338,4 +350,16 @@ func (u *User) DeleteVacation(id int64) bool {
 	n := len(u.Vacations)
 	u.Vacations = slices.DeleteFunc(u.Vacations, func(v Vacation) bool { return v.ID == id })
 	return len(u.Vacations) < n
+}
+
+func (u *User) AddPlannedExpense(e PlannedExpense) PlannedExpense {
+	e.ID = u.nextID()
+	u.PlannedExpenses = append(u.PlannedExpenses, e)
+	return e
+}
+
+func (u *User) DeletePlannedExpense(id int64) bool {
+	n := len(u.PlannedExpenses)
+	u.PlannedExpenses = slices.DeleteFunc(u.PlannedExpenses, func(e PlannedExpense) bool { return e.ID == id })
+	return len(u.PlannedExpenses) < n
 }
