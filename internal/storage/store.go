@@ -2,8 +2,9 @@
 //
 // All users are loaded into memory on open (the bot is personal and the data is small),
 // so reads never hit the database. Every change is written in a single SQL
-// transaction: settings, categories and accounts are rewritten in full (there are
-// only a few of them), while transactions are written as additions and deletions only.
+// transaction: settings, categories, accounts, salary and vacations are rewritten in
+// full (there are only a few of them), while transactions are written as additions and
+// deletions only.
 package storage
 
 import (
@@ -84,6 +85,23 @@ WHERE kind = 'credit' AND payment_amount > 0;
 UPDATE accounts SET payment_day = 0 WHERE kind = 'credit';
 `,
 	`ALTER TABLE transactions ADD COLUMN market_to_amount INTEGER NOT NULL DEFAULT 0;`,
+	`
+CREATE TABLE salaries (
+	user_id     INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	account_id  INTEGER NOT NULL,
+	currency    TEXT    NOT NULL,
+	amount      INTEGER NOT NULL,
+	advance_day INTEGER NOT NULL DEFAULT 0,
+	pay_day     INTEGER NOT NULL
+);
+CREATE TABLE vacations (
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	id         INTEGER NOT NULL,
+	start_date TEXT    NOT NULL,
+	end_date   TEXT    NOT NULL,
+	PRIMARY KEY (user_id, id)
+);
+`,
 }
 
 // schemaVersion is the current schema version.
@@ -281,6 +299,26 @@ func persist(ctx context.Context, tx *sql.Tx, u *User, before map[int64]bool) er
 		}
 	}
 
+	if _, err := tx.ExecContext(ctx, `DELETE FROM salaries WHERE user_id = ?`, u.ID); err != nil {
+		return err
+	}
+	if sal := u.Salary; sal != nil {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO salaries (user_id, account_id, currency, amount, advance_day, pay_day) VALUES (?, ?, ?, ?, ?, ?)`,
+			u.ID, sal.AccountID, sal.Currency, sal.Amount, sal.AdvanceDay, sal.PayDay); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vacations WHERE user_id = ?`, u.ID); err != nil {
+		return err
+	}
+	for _, v := range u.Vacations {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vacations (user_id, id, start_date, end_date) VALUES (?, ?, ?, ?)`,
+			u.ID, v.ID, v.Start.UTC().Format(dateLayout), v.End.UTC().Format(dateLayout)); err != nil {
+			return err
+		}
+	}
+
 	// Transactions are never edited, so inserting new ones and deleting removed ones is enough.
 	insert, err := tx.PrepareContext(ctx, `
 		INSERT INTO transactions (user_id, id, type, account_id, amount, to_account_id, to_amount, market_to_amount, category, note, created_at)
@@ -376,6 +414,50 @@ func loadUsers(ctx context.Context, db *sql.DB, onlyID int64) (map[int64]*User, 
 		})
 	if err != nil {
 		return nil, fmt.Errorf("чтение счетов: %w", err)
+	}
+
+	err = query(ctx, db, `
+		SELECT user_id, account_id, currency, amount, advance_day, pay_day
+		FROM salaries WHERE (? = 0 OR user_id = ?)`,
+		onlyID, func(rows *sql.Rows) error {
+			var uid int64
+			sal := &Salary{}
+			if err := rows.Scan(&uid, &sal.AccountID, &sal.Currency, &sal.Amount, &sal.AdvanceDay, &sal.PayDay); err != nil {
+				return err
+			}
+			if u := users[uid]; u != nil {
+				u.Salary = sal
+			}
+			return nil
+		})
+	if err != nil {
+		return nil, fmt.Errorf("чтение зарплаты: %w", err)
+	}
+
+	err = query(ctx, db, `
+		SELECT user_id, id, start_date, end_date
+		FROM vacations WHERE (? = 0 OR user_id = ?) ORDER BY user_id, start_date, id`,
+		onlyID, func(rows *sql.Rows) error {
+			var uid int64
+			var start, end string
+			v := Vacation{}
+			if err := rows.Scan(&uid, &v.ID, &start, &end); err != nil {
+				return err
+			}
+			var err error
+			if v.Start, err = time.Parse(dateLayout, start); err != nil {
+				return err
+			}
+			if v.End, err = time.Parse(dateLayout, end); err != nil {
+				return err
+			}
+			if u := users[uid]; u != nil {
+				u.Vacations = append(u.Vacations, v)
+			}
+			return nil
+		})
+	if err != nil {
+		return nil, fmt.Errorf("чтение отпусков: %w", err)
 	}
 
 	err = query(ctx, db, `

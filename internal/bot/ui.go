@@ -23,6 +23,7 @@ const (
 	btnHistory  = "📜 История"
 	btnReport   = "📊 Отчёт"
 	btnAccounts = "🏦 Счета"
+	btnPlan     = "📈 Прогноз"
 	btnSettings = "⚙️ Настройки"
 )
 
@@ -30,7 +31,7 @@ var mainKeyboard = &tg.ReplyKeyboard{
 	Keyboard: [][]tg.KeyboardButton{
 		{{Text: btnExpense}, {Text: btnIncome}, {Text: btnTransfer}},
 		{{Text: btnBalance}, {Text: btnHistory}, {Text: btnReport}},
-		{{Text: btnAccounts}, {Text: btnSettings}},
+		{{Text: btnAccounts}, {Text: btnPlan}, {Text: btnSettings}},
 	},
 	ResizeKeyboard:        true,
 	IsPersistent:          true,

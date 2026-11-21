@@ -1777,3 +1777,182 @@ func TestBalanceDebtsInBaseCurrencyOnly(t *testing.T) {
 	contains(t, txt, "Всего <b>"+money.Format(900000, "RUB"))
 	contains(t, txt, "За вычетом долгов <b>"+money.Format(400000, "RUB"))
 }
+
+// --- planned income ---
+
+func TestPlanWithoutSalaryOffersSetup(t *testing.T) {
+	h := newHarness(t, "")
+	h.type_(btnPlan)
+	last := h.tg.last(t)
+	contains(t, last.text(), "Плановые доходы")
+	if !last.hasButton("p:s") {
+		t.Errorf("no salary setup button: %v", last.buttons())
+	}
+}
+
+func TestSetupSalaryAndForecast(t *testing.T) {
+	h := newHarness(t, ratesServer(t))
+	acc := h.addAccount("Тинькофф", storage.KindBank, "RUB", 1000000)
+	h.addAccount("Кредитка", storage.KindCredit, "RUB", -500000)
+
+	h.type_(btnPlan)
+	h.pressLast("p:s")
+	if h.tg.last(t).hasButton("p:sa:2") {
+		t.Error("a credit card must not be offered for the salary")
+	}
+	h.pressLast(fmt.Sprintf("p:sa:%d", acc))
+	h.type_("150 000")
+	h.type_("20")
+	h.type_("5")
+
+	var sal *storage.Salary
+	h.user(func(u *storage.User) { sal = u.Salary })
+	if sal == nil || *sal != (storage.Salary{AccountID: acc, Currency: "RUB", Amount: 15000000, AdvanceDay: 20, PayDay: 5}) {
+		t.Fatalf("salary = %+v", sal)
+	}
+	text := h.tg.last(t).text()
+	contains(t, text, "✅ Зарплата сохранена")
+	contains(t, text, "Аванс 20-го, зарплата 5-го")
+	contains(t, text, "Сейчас на счетах: <b>10\u00a0000\u00a0₽</b>") // debts are not counted
+	contains(t, text, "Будет к")
+	if !strings.Contains(text, "аванс за") && !strings.Contains(text, "зарплата за") {
+		t.Errorf("no payments in %q", text)
+	}
+}
+
+func TestSalaryWithoutAdvanceAndDelete(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 0)
+	h.type_(btnPlan)
+	h.pressLast("p:s")
+	h.pressLast(fmt.Sprintf("p:sa:%d", acc))
+	h.type_("100000")
+	h.pressLast("p:na")
+	h.type_("10")
+	h.user(func(u *storage.User) {
+		if u.Salary == nil || u.Salary.AdvanceDay != 0 || u.Salary.PayDay != 10 {
+			t.Errorf("salary = %+v", u.Salary)
+		}
+	})
+	contains(t, h.tg.last(t).text(), "Выплата 10-го, без аванса")
+
+	h.pressLast("p:s")
+	h.pressLast("p:sd")
+	h.user(func(u *storage.User) {
+		if u.Salary != nil {
+			t.Errorf("salary not deleted: %+v", u.Salary)
+		}
+	})
+}
+
+func TestSalaryBadInput(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 0)
+	h.press(1, fmt.Sprintf("p:sa:%d", acc))
+	h.type_("много")
+	contains(t, h.tg.last(t).text(), "Не понял сумму")
+	h.type_("100000")
+	h.type_("40")
+	contains(t, h.tg.last(t).text(), "от 1 до 31")
+	h.press(1, "p:na")
+	h.press(1, "p:na") // stale: the advance step is over
+	contains(t, h.tg.last(t).text(), "устарело")
+}
+
+func TestAddAndDeleteVacation(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 0)
+	_ = h.b.store.Update(testUser, func(u *storage.User) error {
+		u.Salary = &storage.Salary{AccountID: acc, Currency: "RUB", Amount: 10000000, AdvanceDay: 20, PayDay: 5}
+		return nil
+	})
+	start := time.Now().UTC().AddDate(0, 1, 0)
+	h.press(1, "p:va")
+	h.type_(start.Format("02.01.2006"))
+	h.type_("14")
+
+	var vacs []storage.Vacation
+	h.user(func(u *storage.User) { vacs = append(vacs, u.Vacations...) })
+	if len(vacs) != 1 || !vacs[0].Start.Equal(civilDate(start)) || vacs[0].End.Before(vacs[0].Start.AddDate(0, 0, 13)) {
+		t.Fatalf("vacations = %+v", vacs)
+	}
+	text := h.tg.last(t).text()
+	contains(t, text, "✅ Отпуск добавлен")
+	contains(t, text, "Отпускные ≈")
+
+	// An overlapping vacation is rejected.
+	h.press(1, "p:va")
+	h.type_(start.AddDate(0, 0, 3).Format("02.01.2006"))
+	h.type_("3")
+	contains(t, h.tg.last(t).text(), "пересекается")
+
+	h.press(1, fmt.Sprintf("p:vd:%d", vacs[0].ID))
+	h.user(func(u *storage.User) {
+		if len(u.Vacations) != 0 {
+			t.Errorf("vacation not deleted: %+v", u.Vacations)
+		}
+	})
+}
+
+func TestForecastToDate(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 500000)
+	_ = h.b.store.Update(testUser, func(u *storage.User) error {
+		u.Salary = &storage.Salary{AccountID: acc, Currency: "RUB", Amount: 10000000, AdvanceDay: 20, PayDay: 5}
+		return nil
+	})
+	h.press(1, "p:d")
+	h.type_("вчера")
+	contains(t, h.tg.last(t).text(), "Введите дату")
+	until := time.Now().UTC().AddDate(0, 3, 0)
+	h.type_(until.Format("02.01.2006"))
+	text := h.tg.last(t).text()
+	contains(t, text, "Прогноз на")
+	contains(t, text, "Сейчас на счетах: <b>5\u00a0000\u00a0₽</b>")
+	contains(t, text, "Будет к")
+}
+
+func TestParseVacEnd(t *testing.T) {
+	start := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"14", "2027-01-18", true}, // January holidays extend the vacation
+		{"14 дн", "2027-01-18", true},
+		{"3", "2026-12-30", true},
+		{"10.01", "2027-01-10", true},
+		{"27.12.2026", "", false}, // before the start
+		{"0", "", false},
+		{"абв", "", false},
+	}
+	for _, c := range cases {
+		got, ok := parseVacEnd(c.in, start)
+		if ok != c.ok || (ok && got.Format("2006-01-02") != c.want) {
+			t.Errorf("parseVacEnd(%q) = %s, %v; want %s, %v", c.in, got.Format("2006-01-02"), ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestTodaysPaymentHiddenOnlyByMatchingIncome(t *testing.T) {
+	today := civilDate(time.Now().UTC())
+	d := planData{
+		salary: &storage.Salary{Currency: "RUB", Amount: 10000000, PayDay: today.Day()},
+	}
+	// Without an advance the payment of 100 000 ₽ is due today unless today is a day off.
+	ps, _ := d.upcoming(today, today)
+	if len(ps) == 0 {
+		t.Skip("today is a day off, no payment is due")
+	}
+	amount := ps[0].Amount
+
+	d.todayIn = []int64{150000} // a side job, not the salary
+	if ps, received := d.upcoming(today, today); len(ps) != 1 || received {
+		t.Errorf("an unrelated income hid the payment: %+v, %v", ps, received)
+	}
+	d.todayIn = []int64{150000, amount * 9 / 10}
+	if ps, received := d.upcoming(today, today); len(ps) != 0 || !received {
+		t.Errorf("the recorded salary was not matched: %+v, %v", ps, received)
+	}
+}

@@ -737,3 +737,52 @@ func TestMigrateV2MovesCreditPaymentToMinPayment(t *testing.T) {
 		}
 	})
 }
+
+func TestSalaryAndVacationsPersist(t *testing.T) {
+	s, p := openTemp(t)
+	day := func(d int) time.Time { return time.Date(2026, 12, d, 0, 0, 0, 0, time.UTC) }
+	_ = s.Update(1, func(u *User) error {
+		a := u.AddAccount("Card", KindBank, "RUB", t0)
+		u.Salary = &Salary{AccountID: a.ID, Currency: "RUB", Amount: 15000000, AdvanceDay: 20, PayDay: 5}
+		u.AddVacation(day(14), day(27))
+		u.AddVacation(day(1), day(3)) // kept sorted by start
+		return nil
+	})
+	s2 := reopen(t, s, p)
+	s2.View(1, func(u *User) {
+		if u.Salary == nil || *u.Salary != (Salary{AccountID: 1, Currency: "RUB", Amount: 15000000, AdvanceDay: 20, PayDay: 5}) {
+			t.Errorf("salary = %+v", u.Salary)
+		}
+		if len(u.Vacations) != 2 || !u.Vacations[0].Start.Equal(day(1)) || !u.Vacations[1].End.Equal(day(27)) {
+			t.Errorf("vacations = %+v", u.Vacations)
+		}
+	})
+	_ = s2.Update(1, func(u *User) error {
+		u.Salary = nil
+		if !u.DeleteVacation(u.Vacations[0].ID) {
+			t.Error("vacation not deleted")
+		}
+		return nil
+	})
+	s3 := reopen(t, s2, p)
+	s3.View(1, func(u *User) {
+		if u.Salary != nil || len(u.Vacations) != 1 {
+			t.Errorf("after delete: salary = %+v, vacations = %+v", u.Salary, u.Vacations)
+		}
+	})
+}
+
+func TestRemoveSalaryAccountClearsSalary(t *testing.T) {
+	u := newUser(1)
+	a := u.AddAccount("A", KindBank, "RUB", t0)
+	b := u.AddAccount("B", KindBank, "RUB", t0)
+	u.Salary = &Salary{AccountID: a.ID, Currency: "RUB", Amount: 100, PayDay: 5}
+	u.RemoveAccount(b.ID)
+	if u.Salary == nil {
+		t.Fatal("removing another account cleared the salary")
+	}
+	u.RemoveAccount(a.ID)
+	if u.Salary != nil {
+		t.Errorf("salary = %+v, want nil", u.Salary)
+	}
+}

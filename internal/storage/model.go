@@ -88,6 +88,24 @@ type Transaction struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+// Salary describes a regular salary: the monthly amount is paid in two parts, an
+// advance for the first half of the month and the rest for the second half, each in
+// proportion to the working days. Without an advance the whole month is paid at once.
+type Salary struct {
+	AccountID  int64  `json:"account_id"` // account the salary arrives to
+	Currency   string `json:"currency"`
+	Amount     int64  `json:"amount"`      // per month, take-home
+	AdvanceDay int    `json:"advance_day"` // day of month of the advance, 1–31; 0 means no advance
+	PayDay     int    `json:"pay_day"`     // day of month of the salary, 1–31
+}
+
+// Vacation is a paid vacation; dates are calendar dates at midnight UTC, both inclusive.
+type Vacation struct {
+	ID    int64     `json:"id"`
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
+}
+
 // User holds all data of a single user. Balances are not stored but computed from
 // transactions, so deleting any transaction automatically corrects the balances.
 type User struct {
@@ -98,6 +116,8 @@ type User struct {
 	IncomeCategories  []string       `json:"income_categories"`
 	Accounts          []*Account     `json:"accounts"`
 	Transactions      []*Transaction `json:"transactions"`
+	Salary            *Salary        `json:"salary,omitempty"`
+	Vacations         []Vacation     `json:"vacations,omitempty"`
 	NextID            int64          `json:"next_id"`
 }
 
@@ -217,6 +237,9 @@ func (u *User) RemoveAccount(id int64) (archived bool) {
 	} else {
 		u.Accounts = slices.DeleteFunc(u.Accounts, func(a *Account) bool { return a.ID == id })
 	}
+	if u.Salary != nil && u.Salary.AccountID == id {
+		u.Salary = nil // the forecast would count money arriving to an account that is gone
+	}
 	if u.DefaultAccountID == id {
 		u.DefaultAccountID = 0
 		if d := u.DefaultAccount(); d != nil {
@@ -301,4 +324,18 @@ func (u *User) DeleteTransaction(id int64) bool {
 	}
 	u.Transactions = slices.Delete(u.Transactions, i, i+1)
 	return true
+}
+
+// AddVacation adds a vacation keeping the list sorted by start date.
+func (u *User) AddVacation(start, end time.Time) Vacation {
+	v := Vacation{ID: u.nextID(), Start: start, End: end}
+	i, _ := slices.BinarySearchFunc(u.Vacations, v, func(a, b Vacation) int { return a.Start.Compare(b.Start) })
+	u.Vacations = slices.Insert(u.Vacations, i, v)
+	return v
+}
+
+func (u *User) DeleteVacation(id int64) bool {
+	n := len(u.Vacations)
+	u.Vacations = slices.DeleteFunc(u.Vacations, func(v Vacation) bool { return v.ID == id })
+	return len(u.Vacations) < n
 }
