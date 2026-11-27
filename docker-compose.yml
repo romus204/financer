@@ -1,7 +1,8 @@
 services:
   financer:
     build: .
-    image: financer:latest
+    # Set IMAGE to run an image from a registry instead of building locally.
+    image: ${IMAGE:-financer:latest}
     restart: unless-stopped
     env_file: .env
     environment:

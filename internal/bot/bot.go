@@ -75,6 +75,9 @@ type session struct {
 	plan    *planDraft
 	accID   int64
 	catType storage.TxType
+
+	restore      *storage.User // data from a backup waiting for confirmation
+	restoreMsgID int           // message with the restore confirmation
 }
 
 func (s *session) reset() { *s = session{} }
@@ -174,11 +177,15 @@ func (b *Bot) onMessage(ctx context.Context, m *tg.Message) {
 			"</code>\nДобавьте его в <code>ALLOWED_USER_IDS</code>, чтобы пользоваться ботом.", nil)
 		return
 	}
+	s := b.sess(r.uid)
+	if m.Document != nil {
+		b.onDocument(r, s, m.Document)
+		return
+	}
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
 		return
 	}
-	s := b.sess(r.uid)
 
 	cmd := text
 	if strings.HasPrefix(cmd, "/") {
@@ -361,7 +368,7 @@ func (b *Bot) cmdHelp(r *req) {
 <b>📜 История</b> — последние операции с итогами за день, любую можно открыть и удалить.
 <b>📊 Отчёт</b> — доходы и расходы по категориям за месяц.
 <b>📈 Прогноз</b> — плановые доходы. Укажи зарплату на руки и дни аванса и зарплаты: бот посчитает выплаты по рабочим дням производственного календаря, учтёт отпуска и отпускные. Добавь плановые расходы (аренда, подписки, разовые покупки) — вместе с платежами по кредитам и кредиткам они вычитаются из прогноза, и видно, сколько денег будет к любой дате.
-<b>⚙️ Настройки</b> — основная валюта, категории, экспорт в CSV.
+<b>⚙️ Настройки</b> — основная валюта, категории, экспорт в CSV и резервная копия: скачай файл со всеми данными, а чтобы восстановить их — просто отправь этот файл боту.
 
 После каждой записи есть кнопка <b>↩️ Отменить</b>. /cancel — прервать любое действие.`)
 }

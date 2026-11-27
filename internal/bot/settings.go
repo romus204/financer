@@ -28,6 +28,7 @@ func (b *Bot) showSettings(r *req) {
 		row(btn("🏷 Категории расходов", "s:c:e")),
 		row(btn("🏷 Категории доходов", "s:c:i")),
 		row(btn("📤 Экспорт в CSV", "s:x")),
+		row(btn("💾 Резервная копия", "s:bk")),
 	))
 }
 
@@ -114,6 +115,20 @@ func (b *Bot) cbSettings(r *req, s *session, p []string) {
 	case "x":
 		s.cancelInput()
 		b.exportCSV(r)
+
+	case "bk":
+		s.cancelInput()
+		b.showBackup(r)
+
+	case "bkx":
+		s.cancelInput()
+		b.exportBackup(r)
+
+	case "bkr":
+		b.confirmRestore(r, s)
+
+	case "bkc":
+		b.cancelRestore(r, s)
 	}
 }
 

@@ -63,9 +63,32 @@ type fakeTG struct {
 	nextID int
 	// failEdit makes editMessageText return an API error.
 	failEdit bool
+	// files are served by getFile and the file download endpoint, keyed by file_id.
+	files map[string][]byte
+	// docs are the files sent with sendDocument.
+	docs [][]byte
 }
 
 func (f *fakeTG) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutPrefix(r.URL.Path, "/file/bot"+testToken+"/"); ok {
+		f.mu.Lock()
+		data, found := f.files[id]
+		f.mu.Unlock()
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(data)
+		return
+	}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		if file, _, err := r.FormFile("document"); err == nil {
+			data, _ := io.ReadAll(file)
+			f.mu.Lock()
+			f.docs = append(f.docs, data)
+			f.mu.Unlock()
+		}
+	}
 	prefix := "/bot" + testToken + "/"
 	if !strings.HasPrefix(r.URL.Path, prefix) {
 		http.Error(w, "bad path "+r.URL.Path, 404)
@@ -88,6 +111,8 @@ func (f *fakeTG) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id := f.nextID
 		f.mu.Unlock()
 		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":%v,"type":"private"}}}`, id, body["chat_id"])
+	case "getFile":
+		fmt.Fprintf(w, `{"ok":true,"result":{"file_id":%[1]q,"file_path":%[1]q}}`, body["file_id"])
 	case "editMessageText":
 		if f.failEdit {
 			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}`)
@@ -2121,5 +2146,100 @@ func TestLongForecastFitsTelegramLimit(t *testing.T) {
 	contains(t, text, "Будет к")
 	if n := len([]rune(text)); n > 4096 {
 		t.Errorf("message is %d characters long", n)
+	}
+}
+
+// sendFile sends a document to the bot as the test user.
+func (h *harness) sendFile(id string, data []byte) {
+	h.tg.mu.Lock()
+	if h.tg.files == nil {
+		h.tg.files = map[string][]byte{}
+	}
+	h.tg.files[id] = data
+	h.tg.mu.Unlock()
+	h.upd++
+	h.b.handleUpdate(h.ctx, tg.Update{UpdateID: h.upd, Message: &tg.Message{
+		MessageID: int(h.upd), From: &tg.User{ID: testUser}, Chat: tg.Chat{ID: testUser, Type: "private"},
+		Document: &tg.Document{FileID: id, FileName: id, FileSize: int64(len(data))},
+	}})
+}
+
+func TestBackupExportAndRestore(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Карта", storage.KindBank, "RUB", 100000)
+
+	h.press(1, "s:bkx")
+	if len(h.tg.docs) != 1 || h.tg.lastToast(t) != "Файл отправлен" {
+		t.Fatalf("docs = %d, toast = %q", len(h.tg.docs), h.tg.lastToast(t))
+	}
+	backup := h.tg.docs[0]
+
+	h.type_("350 кофе")
+	h.pressLast(h.cat(0))
+	h.addAccount("Наличные", storage.KindCash, "RUB", 0)
+	if len(h.txs()) != 2 {
+		t.Fatalf("txs = %+v", h.txs())
+	}
+
+	h.sendFile("backup.db", backup)
+	preview := h.tg.last(t)
+	contains(t, preview.text(), "счетов — 1, операций — 1")
+	if !preview.hasButton("s:bkr") {
+		t.Fatalf("no confirm button: %v", preview.buttons())
+	}
+	// A button on an older message must not trigger the restore.
+	h.press(1, "s:bkr")
+	if len(h.txs()) != 2 {
+		t.Fatal("restored from a stale button")
+	}
+
+	h.pressLast("s:bkr")
+	if len(h.tg.docs) != 2 {
+		t.Fatalf("no backup of the current data before the restore: %d docs", len(h.tg.docs))
+	}
+	if txs := h.txs(); len(txs) != 1 || h.balance(acc) != 100000 {
+		t.Errorf("after restore: txs = %+v, balance = %d", txs, h.balance(acc))
+	}
+	h.user(func(u *storage.User) {
+		if len(u.Accounts) != 1 {
+			t.Errorf("accounts = %+v", u.Accounts)
+		}
+	})
+	if h.tg.lastToast(t) != "Данные восстановлены" {
+		t.Errorf("toast = %q", h.tg.lastToast(t))
+	}
+
+	// The copy made before the restore brings the newer data back.
+	h.sendFile("before.db", h.tg.docs[1])
+	h.pressLast("s:bkr")
+	if len(h.txs()) != 2 {
+		t.Errorf("txs = %+v", h.txs())
+	}
+}
+
+func TestRestoreRejectsOtherFiles(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Карта", storage.KindBank, "RUB", 100000)
+	h.sendFile("photo.jpg", []byte("\xff\xd8\xff not a database"))
+	contains(t, h.tg.last(t).text(), "Это не резервная копия")
+	h.press(1, "s:bkr")
+	contains(t, h.tg.last(t).text(), "устарело")
+	if len(h.txs()) != 1 {
+		t.Errorf("txs = %+v", h.txs())
+	}
+}
+
+func TestRestoreCancel(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Карта", storage.KindBank, "RUB", 100000)
+	h.press(1, "s:bkx")
+	h.type_("350 кофе")
+	h.pressLast(h.cat(0))
+	h.sendFile("backup.db", h.tg.docs[0])
+	msg := h.tg.lastSentID()
+	h.press(msg, "s:bkc")
+	h.press(msg, "s:bkr")
+	if len(h.txs()) != 2 {
+		t.Errorf("restored after cancel: %+v", h.txs())
 	}
 }

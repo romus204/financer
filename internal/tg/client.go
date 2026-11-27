@@ -19,16 +19,19 @@ import (
 const apiBase = "https://api.telegram.org/bot"
 
 type Client struct {
-	base string
-	http *http.Client
+	base     string
+	fileBase string
+	http     *http.Client
 }
 
 func New(token string) *Client { return NewWithURL(token, apiBase) }
 
 // NewWithURL lets you set a custom Bot API address (a local server or a test stub).
+// apiURL ends with "/bot"; files are downloaded from the "/file/bot" path next to it.
 func NewWithURL(token, apiURL string) *Client {
 	return &Client{
-		base: apiURL + token + "/",
+		base:     apiURL + token + "/",
+		fileBase: strings.TrimSuffix(apiURL, "bot") + "file/bot" + token + "/",
 		// The timeout is longer than the getUpdates long polling.
 		http: &http.Client{Timeout: 75 * time.Second},
 	}
@@ -73,12 +76,7 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 func (c *Client) do(method string, req *http.Request, out any) error {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		// url.Error contains the full URL including the bot token — strip it from the error.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return fmt.Errorf("telegram %s: %w", method, err)
+		return fmt.Errorf("telegram %s: %w", method, stripURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -178,6 +176,48 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, filename string
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	return c.do("sendDocument", req, nil)
+}
+
+// GetFile returns information about a file; its FilePath is passed to DownloadFile.
+func (c *Client) GetFile(ctx context.Context, fileID string) (*File, error) {
+	var f File
+	if err := c.call(ctx, "getFile", map[string]any{"file_id": fileID}, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DownloadFile downloads a file by its FilePath; a file larger than limit bytes is an error.
+func (c *Client) DownloadFile(ctx context.Context, filePath string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.fileBase+filePath, nil)
+	if err != nil {
+		return nil, errors.New("telegram download: не удалось создать запрос")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("telegram download: %w", stripURL(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("telegram download: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("telegram download: %w", err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("telegram download: файл больше %d байт", limit)
+	}
+	return data, nil
+}
+
+// stripURL removes the request URL from an error: it contains the bot token.
+func stripURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 func textParams(text string) map[string]any {

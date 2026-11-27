@@ -10,6 +10,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -143,6 +144,7 @@ func parseOpt(s, layout string) (time.Time, error) {
 type Store struct {
 	mu    sync.Mutex
 	db    *sql.DB
+	dir   string // data directory, also used for temporary backup files
 	users map[int64]*User
 }
 
@@ -157,26 +159,38 @@ func Open(path string) (*Store, error) {
 	if dir != "." {
 		_ = os.Chmod(dir, 0o700) // MkdirAll doesn't change permissions of an existing directory
 	}
-	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openDB(path, "&_pragma=journal_mode(WAL)")
 	if err != nil {
-		return nil, fmt.Errorf("открытие базы: %w", err)
+		return nil, err
 	}
-	// A single connection: writes are sequential anyway, and pragmas apply per connection.
-	db.SetMaxOpenConns(1)
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("инициализация базы %s: %w", path, err)
 	}
 	_ = os.Chmod(path, 0o600)
+	removeTempFiles(dir)
 
 	users, err := loadUsers(context.Background(), db, 0)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, users: users}, nil
+	return &Store{db: db, dir: dir, users: users}, nil
 }
+
+// openDB opens an SQLite file; pragmas are extra DSN parameters starting with "&".
+func openDB(path, pragmas string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"+pragmas)
+	if err != nil {
+		return nil, fmt.Errorf("открытие базы: %w", err)
+	}
+	// A single connection: writes are sequential anyway, and pragmas apply per connection.
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// ErrNewerSchema means the database was created by a newer version of the bot.
+var ErrNewerSchema = errors.New("база создана более новой версией бота")
 
 func migrate(db *sql.DB) error {
 	var version int
@@ -184,7 +198,7 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	if version > schemaVersion {
-		return fmt.Errorf("база создана более новой версией бота (схема %d, поддерживается %d)", version, schemaVersion)
+		return fmt.Errorf("%w (схема %d, поддерживается %d)", ErrNewerSchema, version, schemaVersion)
 	}
 	for v := version; v < schemaVersion; v++ {
 		tx, err := db.Begin()
