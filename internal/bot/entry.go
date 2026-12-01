@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"financer/internal/money"
 	"financer/internal/storage"
@@ -21,12 +23,17 @@ type draft struct {
 	toAccountID int64
 	amount      int64
 	toAmount    int64
-	estimate    int64 // credited amount at the current rate, shown on the button and kept as the market amount
+	estimate    int64  // credited amount at the current rate, shown on the button and kept as the market amount
+	category    string // category typed by the user, matched against the known ones
+	typed       string // text typed after the amount; becomes the note if another category is picked
 	note        string
 	msgID       int // message holding this draft's buttons
 }
 
-const maxNote = 200
+const (
+	maxNote   = 200
+	maxRecent = 6 // custom categories offered as buttons in the draft
+)
 
 func (b *Bot) needAccount(r *req) {
 	b.show(r, "Сначала добавьте хотя бы один счёт — карту, банковский счёт или наличные.",
@@ -51,11 +58,11 @@ func (b *Bot) startEntry(r *req, typ storage.TxType) {
 	}
 	s.draft = &draft{typ: typ, accountID: acc.ID}
 	s.step = stepAmount
-	title, example := "➖ <b>Расход</b>", "350 кофе"
+	title, example := "➖ <b>Расход</b>", "350 пиво"
 	if typ == storage.TxIncome {
 		title, example = "➕ <b>Доход</b>", "50000 зарплата"
 	}
-	b.send(r, fmt.Sprintf("%s · %s\n\nВведите сумму и, если нужно, комментарий:\n<code>%s</code>\n\n<i>Счёт можно будет сменить на следующем шаге.</i>",
+	b.send(r, fmt.Sprintf("%s · %s\n\nВведите сумму и, если нужно, категорию — любую, даже ту, которой нет в списке:\n<code>%s</code>\n\n<i>Счёт можно будет сменить на следующем шаге.</i>",
 		title, accLabel(&acc), example), kb(row(btn("❌ Отмена", "x"))))
 }
 
@@ -63,7 +70,7 @@ func (b *Bot) startEntry(r *req, typ storage.TxType) {
 func (b *Bot) quickEntry(r *req, s *session, text string) {
 	in, err := money.ParseInput(text)
 	if err != nil {
-		b.sendMenu(r, "🤔 Не понял. Чтобы записать расход, отправьте сумму и комментарий: <code>350 кофе</code>\n"+
+		b.sendMenu(r, "🤔 Не понял. Чтобы записать расход, отправьте сумму и категорию: <code>350 кофе</code>\n"+
 			"Доход — со знаком плюс: <code>+50000 зарплата</code>\n\nИли выберите действие в меню 👇")
 		return
 	}
@@ -128,7 +135,15 @@ func (b *Bot) fillDraft(r *req, s *session, in money.Input) {
 			kb(row(btn("➕ Добавить счёт", "a:new"))))
 		return
 	}
-	d.accountID, d.amount, d.note = acc.ID, in.Amount, truncate(in.Note, maxNote)
+	d.accountID, d.amount, d.typed = acc.ID, in.Amount, truncate(in.Note, maxNote)
+	d.category = ""
+	switch {
+	case utf8.RuneCountInString(d.typed) > maxCategory:
+		// Too long for a category: keep it as a note.
+		d.note, d.typed = d.typed, ""
+	case d.typed != "":
+		b.store.View(r.uid, func(u *storage.User) { d.category = resolveCategory(u, d.typ, d.typed) })
+	}
 	s.step = stepIdle
 	d.msgID = b.sendScreen(r, b.renderDraft(r.uid, d, ""))
 }
@@ -149,6 +164,9 @@ func (b *Bot) renderDraft(uid int64, d *draft, footer string) screen {
 		var sb strings.Builder
 		sb.WriteString(title + money.Format(d.amount, a.Currency) + "</b>\n")
 		fmt.Fprintf(&sb, "%s · остаток %s\n", accLabel(a), money.Format(u.Balance(a.ID), a.Currency))
+		if d.category != "" {
+			fmt.Fprintf(&sb, "🏷 %s\n", esc(d.category))
+		}
 		if d.note != "" {
 			fmt.Fprintf(&sb, "📝 %s\n", esc(d.note))
 		}
@@ -157,18 +175,31 @@ func (b *Bot) renderDraft(uid int64, d *draft, footer string) screen {
 			text, k = sb.String(), kb(row(btn("« Назад", "d:b")))
 			return
 		}
-		sb.WriteString("\nВыберите категорию 👇")
+		k = kb()
+		if d.category != "" {
+			sb.WriteString("\nСохранить или выбрать другую категорию 👇")
+			k.Add(btn("✅ Сохранить", "d:ok"))
+		} else {
+			sb.WriteString("\nВыберите категорию или напишите свою 👇")
+		}
 		text = sb.String()
 
 		cats := u.Categories(d.typ)
-		btns := make([]tg.InlineButton, 0, len(cats)+1)
+		recent := recentCategories(u, d.typ, maxRecent)
+		btns := make([]tg.InlineButton, 0, len(cats)+len(recent)+1)
 		for i, c := range cats {
 			btns = append(btns, btn(c, "d:c:"+strconv.Itoa(i)+":"+catHash(c)))
 		}
-		if len(cats) == 0 {
+		for _, c := range recent {
+			btns = append(btns, btn(c, "d:r:"+catHash(c)))
+		}
+		if len(btns) == 0 && d.category == "" {
 			btns = append(btns, btn("✅ Без категории", "d:c:-1"))
 		}
-		k = kb(grid(btns, 2)...)
+		for _, line := range grid(btns, 2) {
+			k.Add(line...)
+		}
+		k.Add(btn("✏️ Своя категория", "d:t"))
 		k.Add(btn("💳 Счёт", "d:a"), btn("📝 Комментарий", "d:n"), btn("❌", "d:x"))
 	})
 	return screen{text, k}
@@ -182,7 +213,37 @@ func (b *Bot) cbDraft(r *req, s *session, p []string) {
 	}
 	switch arg(p, 0) {
 	case "c":
-		b.saveEntry(r, s, int(argInt(p, 1)), arg(p, 2))
+		idx, hash := int(argInt(p, 1)), arg(p, 2)
+		b.saveEntry(r, s, func(u *storage.User) (string, error) {
+			if idx < 0 {
+				return "", nil
+			}
+			cats := u.Categories(d.typ)
+			if idx >= len(cats) || catHash(cats[idx]) != hash {
+				return "", errStale
+			}
+			return cats[idx], nil
+		})
+	case "r":
+		hash := arg(p, 1)
+		b.saveEntry(r, s, func(u *storage.User) (string, error) {
+			// Look through the whole history: the recent list may have shifted since the draft was shown.
+			for i := len(u.Transactions) - 1; i >= 0; i-- {
+				if t := u.Transactions[i]; t.Type == d.typ && t.Category != "" && catHash(t.Category) == hash {
+					return t.Category, nil
+				}
+			}
+			return "", errStale
+		})
+	case "ok":
+		if d.category == "" {
+			b.stale(r)
+			return
+		}
+		b.saveEntry(r, s, func(*storage.User) (string, error) { return d.category, nil })
+	case "t":
+		s.step = stepDraftCategory
+		d.msgID = b.showScreen(r, b.renderDraft(r.uid, d, "✍️ Напишите категорию сообщением, например <code>🍺 Пиво тёмное</code>."))
 	case "a":
 		s.cancelInput()
 		var text string
@@ -235,8 +296,26 @@ func (b *Bot) inputNote(r *req, s *session, text string) {
 	}
 }
 
-func (b *Bot) saveEntry(r *req, s *session, catIdx int, hash string) {
+// inputDraftCategory takes a category typed after pressing "Own category" and saves the draft.
+func (b *Bot) inputDraftCategory(r *req, s *session, text string) {
 	d := s.draft
+	if d == nil {
+		s.reset()
+		return
+	}
+	name, ok := cleanText(text, maxCategory)
+	if !ok {
+		b.send(r, fmt.Sprintf("Категория должна быть от 1 до %d символов.", maxCategory), nil)
+		return
+	}
+	b.store.View(r.uid, func(u *storage.User) { d.category = resolveCategory(u, d.typ, name) })
+	b.saveEntry(r, s, func(*storage.User) (string, error) { return d.category, nil })
+}
+
+// saveEntry stores the draft with the category returned by pick.
+func (b *Bot) saveEntry(r *req, s *session, pick func(u *storage.User) (string, error)) {
+	d := s.draft
+	s.cancelInput()
 	var text string
 	var txID int64
 	err := b.store.Update(r.uid, func(u *storage.User) error {
@@ -244,15 +323,17 @@ func (b *Bot) saveEntry(r *req, s *session, catIdx int, hash string) {
 		if a == nil {
 			return errAccountGone
 		}
-		cat := ""
-		if cats := u.Categories(d.typ); catIdx >= 0 {
-			if catIdx >= len(cats) || catHash(cats[catIdx]) != hash {
-				return errStale
-			}
-			cat = cats[catIdx]
+		cat, err := pick(u)
+		if err != nil {
+			return err
+		}
+		note := d.note
+		// Text typed after the amount isn't lost when another category is picked.
+		if note == "" && d.typed != "" && !sameCategory(d.typed, cat) {
+			note = d.typed
 		}
 		t := u.AddTransaction(storage.Transaction{
-			Type: d.typ, AccountID: a.ID, Amount: d.amount, Category: cat, Note: d.note,
+			Type: d.typ, AccountID: a.ID, Amount: d.amount, Category: cat, Note: note,
 		}, time.Now())
 		txID = t.ID
 		text = "✅ " + describeTx(u, t) + "\n\nОстаток — " + balancesOf(u, a.ID)
@@ -496,4 +577,60 @@ func catHash(name string) string {
 	h := fnv.New32a()
 	h.Write([]byte(name))
 	return strconv.FormatUint(uint64(h.Sum32()), 36)
+}
+
+// categoryKey normalizes a category name for matching: "🛒 Продукты" and "продукты" are the same.
+func categoryKey(name string) string {
+	name = strings.TrimFunc(name, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	return strings.ToLower(strings.Join(strings.Fields(name), " "))
+}
+
+// sameCategory reports whether typed text names the category; text without letters
+// and digits (just an emoji) has to match exactly.
+func sameCategory(text, cat string) bool {
+	if k := categoryKey(text); k != "" {
+		return k == categoryKey(cat)
+	}
+	return strings.TrimSpace(text) == cat
+}
+
+// resolveCategory turns typed text into a category: a known one with the same name keeps
+// its spelling (and emoji), anything else is used as is.
+func resolveCategory(u *storage.User, typ storage.TxType, text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	key := categoryKey(text)
+	if key == "" {
+		return text
+	}
+	for _, c := range u.Categories(typ) {
+		if categoryKey(c) == key {
+			return c
+		}
+	}
+	for i := len(u.Transactions) - 1; i >= 0; i-- {
+		if t := u.Transactions[i]; t.Type == typ && t.Category != "" && categoryKey(t.Category) == key {
+			return t.Category
+		}
+	}
+	return text
+}
+
+// recentCategories returns up to n most recently used categories that aren't in the preset list.
+func recentCategories(u *storage.User, typ storage.TxType, n int) []string {
+	seen := map[string]bool{}
+	for _, c := range u.Categories(typ) {
+		seen[categoryKey(c)] = true
+	}
+	var out []string
+	for i := len(u.Transactions) - 1; i >= 0 && len(out) < n; i-- {
+		t := u.Transactions[i]
+		if t.Type != typ || t.Category == "" {
+			continue
+		}
+		if k := categoryKey(t.Category); !seen[k] {
+			seen[k] = true
+			out = append(out, t.Category)
+		}
+	}
+	return out
 }

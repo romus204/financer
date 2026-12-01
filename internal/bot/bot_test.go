@@ -1416,7 +1416,7 @@ func TestUnknownCommandWhileAwaitingInputIsNotConsumed(t *testing.T) {
 	if len(h.txs()) != 0 {
 		t.Error("transaction created from command")
 	}
-	h.type_("50 x") // still awaiting amount
+	h.type_("50") // still awaiting amount
 	contains(t, h.tg.last(t).text(), "Выберите категорию")
 }
 
@@ -2241,5 +2241,169 @@ func TestRestoreCancel(t *testing.T) {
 	h.press(msg, "s:bkr")
 	if len(h.txs()) != 2 {
 		t.Errorf("restored after cancel: %+v", h.txs())
+	}
+}
+
+func TestCustomCategoryFromQuickEntry(t *testing.T) {
+	h := newHarness(t, "")
+	acc := h.addAccount("Card", storage.KindBank, "RUB", 100000)
+	h.type_("350 пиво  светлое")
+	draft := h.tg.last(t)
+	contains(t, draft.text(), "🏷 пиво светлое")
+	if !draft.hasButton("d:ok") {
+		t.Fatalf("buttons = %v", draft.buttons())
+	}
+	h.pressLast("d:ok")
+	txs := h.txs()
+	tx := txs[len(txs)-1]
+	if tx.Category != "пиво светлое" || tx.Note != "" || h.balance(acc) != 65000 {
+		t.Errorf("tx = %+v, balance = %d", tx, h.balance(acc))
+	}
+}
+
+func TestTypedCategoryMatchesPreset(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("100 ПРОДУКТЫ")
+	h.pressLast("d:ok")
+	tx := h.txs()[len(h.txs())-1]
+	if tx.Category != "🛒 Продукты" || tx.Note != "" {
+		t.Errorf("tx = %+v", tx)
+	}
+}
+
+func TestRecentCustomCategories(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("100 пиво тёмное")
+	h.pressLast("d:ok")
+
+	// the same name in another case keeps the first spelling
+	h.type_("200 Пиво Тёмное")
+	contains(t, h.tg.last(t).text(), "🏷 пиво тёмное")
+
+	h.type_("300")
+	cb := "d:r:" + catHash("пиво тёмное")
+	if !h.tg.last(t).hasButton(cb) {
+		t.Fatalf("recent category button missing: %v", h.tg.last(t).buttons())
+	}
+	h.pressLast(cb)
+	tx := h.txs()[len(h.txs())-1]
+	if tx.Category != "пиво тёмное" || tx.Amount != 30000 {
+		t.Errorf("tx = %+v", tx)
+	}
+
+	h.type_("400")
+	h.pressLast("d:r:wronghash")
+	if len(h.txs()) != 2 {
+		t.Error("recent category with wrong hash was saved")
+	}
+}
+
+func TestRecentCategoriesSkipPresetsAndLimit(t *testing.T) {
+	u := &storage.User{ExpenseCategories: []string{"🛒 Продукты"}}
+	for i := range maxRecent + 2 {
+		u.Transactions = append(u.Transactions, &storage.Transaction{Type: storage.TxExpense, Category: "c" + strconv.Itoa(i)})
+	}
+	u.Transactions = append(u.Transactions,
+		&storage.Transaction{Type: storage.TxExpense, Category: "продукты"},
+		&storage.Transaction{Type: storage.TxIncome, Category: "бонус"},
+		&storage.Transaction{Type: storage.TxExpense, Category: "C7"},
+	)
+	got := recentCategories(u, storage.TxExpense, maxRecent)
+	want := []string{"C7", "c6", "c5", "c4", "c3", "c2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("recent = %v, want %v", got, want)
+	}
+}
+
+func TestOwnCategoryButton(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("100 кофе")
+	h.pressLast("d:t")
+	contains(t, h.tg.last(t).text(), "Напишите категорию")
+	h.type_("  ☕ Кофейня  ")
+	tx := h.txs()[len(h.txs())-1]
+	if tx.Category != "☕ Кофейня" || tx.Note != "кофе" {
+		t.Errorf("tx = %+v", tx)
+	}
+	contains(t, h.tg.last(t).text(), "☕ Кофейня")
+}
+
+func TestOwnCategoryTooLong(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("100")
+	h.pressLast("d:t")
+	h.type_(strings.Repeat("я", maxCategory+1))
+	contains(t, h.tg.last(t).text(), "от 1 до")
+	if len(h.txs()) != 0 {
+		t.Error("saved with too long category")
+	}
+}
+
+func TestSaveWithoutTypedCategoryIsStale(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("100")
+	h.pressLast("d:ok")
+	if len(h.txs()) != 0 {
+		t.Error("saved without category")
+	}
+}
+
+func TestCategoryKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"🛒 Продукты":     "продукты",
+		"  продукты  ":   "продукты",
+		"🍺 Пиво  тёмное": "пиво тёмное",
+		"🎉":              "",
+	} {
+		if got := categoryKey(in); got != want {
+			t.Errorf("categoryKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestEmojiOnlyTextKeptAsNote(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("350 🍺")
+	h.pressLast(h.cat(0))
+	tx := h.txs()[len(h.txs())-1]
+	if tx.Category != "🛒 Продукты" || tx.Note != "🍺" {
+		t.Errorf("tx = %+v", tx)
+	}
+}
+
+func TestLongTextIsNoteNotCategory(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	long := strings.TrimSpace(strings.Repeat("кофе ", maxCategory/5+1))
+	h.type_("350 " + long)
+	if h.tg.last(t).hasButton("d:ok") {
+		t.Fatal("long text became a category")
+	}
+	h.pressLast(h.cat(1))
+	tx := h.txs()[len(h.txs())-1]
+	if tx.Category != "🍽 Кафе" || tx.Note != long {
+		t.Errorf("tx = %+v", tx)
+	}
+}
+
+func TestRecentCategoryOutsideTopStillWorks(t *testing.T) {
+	h := newHarness(t, "")
+	h.addAccount("Card", storage.KindBank, "RUB", 0)
+	h.type_("100 старая")
+	h.pressLast("d:ok")
+	for i := range maxRecent {
+		h.type_("1 новая" + strconv.Itoa(i))
+		h.pressLast("d:ok")
+	}
+	h.type_("50")
+	h.pressLast("d:r:" + catHash("старая"))
+	if tx := h.txs()[len(h.txs())-1]; tx.Category != "старая" || tx.Amount != 5000 {
+		t.Errorf("tx = %+v", tx)
 	}
 }

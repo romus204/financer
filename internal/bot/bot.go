@@ -39,20 +39,21 @@ func New(api *tg.Client, store *storage.Store, rates *rates.Service, cfg Config)
 type step int
 
 const (
-	stepIdle         step = iota
-	stepAmount            // transaction amount
-	stepTransferTo        // amount credited in a cross-currency transfer
-	stepNote              // note for the draft
-	stepAccCurrency       // currency code of a new account
-	stepAccName           // name of a new account
-	stepAccBalance        // opening balance of a new account
-	stepAccDebt           // current debt of a new credit card or loan
-	stepAccAvailable      // available amount of a new credit card
-	stepAccPayAmount      // monthly payment of a loan
-	stepAccPayDay         // day of month of the payment
-	stepAccMinPay         // minimum payment from a credit card statement
-	stepAccMinPayDue      // due date of the minimum payment
-	stepAccRepayBy        // date by which the whole credit card debt must be repaid
+	stepIdle          step = iota
+	stepAmount             // transaction amount
+	stepTransferTo         // amount credited in a cross-currency transfer
+	stepNote               // note for the draft
+	stepDraftCategory      // custom category for the draft
+	stepAccCurrency        // currency code of a new account
+	stepAccName            // name of a new account
+	stepAccBalance         // opening balance of a new account
+	stepAccDebt            // current debt of a new credit card or loan
+	stepAccAvailable       // available amount of a new credit card
+	stepAccPayAmount       // monthly payment of a loan
+	stepAccPayDay          // day of month of the payment
+	stepAccMinPay          // minimum payment from a credit card statement
+	stepAccMinPayDue       // due date of the minimum payment
+	stepAccRepayBy         // date by which the whole credit card debt must be repaid
 	stepAccRename
 	stepAccAdjust
 	stepAccLimit // available amount of an existing credit card
@@ -252,6 +253,8 @@ func (b *Bot) onMessage(ctx context.Context, m *tg.Message) {
 		b.inputTransferTo(r, s, text)
 	case stepNote:
 		b.inputNote(r, s, text)
+	case stepDraftCategory:
+		b.inputDraftCategory(r, s, text)
 	case stepAccCurrency, stepAccName, stepAccBalance, stepAccDebt, stepAccAvailable,
 		stepAccPayAmount, stepAccPayDay, stepAccMinPay, stepAccMinPayDue, stepAccRepayBy,
 		stepAccRename, stepAccAdjust, stepAccLimit:

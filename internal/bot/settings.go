@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	maxCategory   = 30
+	maxCategory   = 40
 	maxCategories = 40 // Telegram won't show more buttons in a single keyboard
 )
 
@@ -146,7 +146,7 @@ func (b *Bot) showCategories(r *req, typ storage.TxType) {
 	}
 	k := kb(grid(btns, 2)...)
 	k.Add(btn("➕ Добавить", "s:ca:"+code), btn("« Назад", "s:m"))
-	b.show(r, title+"\n\nНажмите на категорию, чтобы удалить её. Операции с ней останутся в истории.", k)
+	b.show(r, title+"\n\nЭто заготовки для быстрого выбора. Любую другую категорию можно просто написать после суммы: <code>350 пиво</code>.\n\nНажмите на категорию, чтобы удалить её. Операции с ней останутся в истории.", k)
 }
 
 func (b *Bot) inputCategory(r *req, s *session, text string) {

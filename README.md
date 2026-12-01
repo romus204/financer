@@ -16,7 +16,7 @@ Written in Go; the only external dependency is the SQLite driver [`modernc.org/s
   - `+50000 зарплата` — income;
   - `20$ такси`, `15 eur обед`, `5000 тг` — the account is picked by currency.
 
-  After the input the bot shows category buttons; on the same screen you can switch the account and add a note.
+  The text after the amount is the category, and it can be anything: `350 пиво тёмное` is filed under "пиво тёмное" even if there is no such category in the settings. Text that matches a preset (`350 продукты` → "🛒 Продукты") uses the preset. The draft also shows buttons for the presets and your recently used custom categories; if you pick another category, the typed text becomes the note. On the same screen you can switch the account and add a note.
 - **Transfers** between your own accounts: cash withdrawals, card top-ups, currency exchange. If the currencies differ, the bot asks how much was received and suggests the amount at the current rate.
 - **Balance**: per-account balances, totals per currency and a grand total in the main currency at the current rate.
 - **History** with pagination and daily totals, overall or per account; any transaction can be opened and deleted.
@@ -24,7 +24,7 @@ Written in Go; the only external dependency is the SQLite driver [`modernc.org/s
 - **📈 Forecast: planned income and expenses**: enter your monthly take-home salary, the account it arrives to and the days of the advance and the salary. The bot splits the month into the advance (days 1–15) and the salary (the rest) in proportion to the working days of the Russian production calendar, moves payments falling on a day off to the working day before, and shows the upcoming payments together with planned expenses and a running total of your money — until the end of the next month or any date you enter; the lowest point is highlighted, so a cash gap is visible in advance. Planned expenses are monthly (rent, subscriptions) or one-off on a date, in any currency; loan payments and credit card minimum payments are included automatically. An income or expense already recorded today with about the planned amount is not counted twice. Vacations reduce the worked days, and the vacation pay (salary / 29.3 × vacation days without public holidays) arrives three days before the vacation. Government day-off transfers are built in for 2025–2027; for later years the standard rule is used (a holiday on a weekend moves to the next working day), so `internal/workcal` needs updating once a new decree is out.
 - **Balance adjustment**: enter the actual balance and the difference is recorded as a separate transaction.
 - **↩️ Undo** right after every entry.
-- **Settings**: main currency, custom expense and income categories, CSV export (opens in Excel), backup and restore: the bot sends a file with all your data, and sending that file back restores it.
+- **Settings**: main currency, preset expense and income categories for quick picking, CSV export (opens in Excel), backup and restore: the bot sends a file with all your data, and sending that file back restores it.
 
 ## Getting started
 
