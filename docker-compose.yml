@@ -2,13 +2,10 @@ services:
   financer:
     build: .
     # Set IMAGE to run an image from a registry instead of building locally.
-    image: ${IMAGE:-financer:latest}
-    restart: unless-stopped
+    image: romus204/financer
+    restart: restart-always
     env_file: .env
     environment:
       DATA_FILE: /data/financer.db
     volumes:
-      - financer-data:/data
-
-volumes:
-  financer-data:
+      - data:/data
